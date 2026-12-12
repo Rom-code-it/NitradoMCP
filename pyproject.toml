@@ -1,6 +1,7 @@
 [project]
 name = "nitrado-mcp"
 version = "0.2.0"
+license = "MIT"
 description = "MCP-Server zur Verwaltung von Nitrado-Gameservern"
 requires-python = ">=3.11"
 dependencies = [

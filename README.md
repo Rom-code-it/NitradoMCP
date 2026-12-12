@@ -170,3 +170,7 @@ schreiben (Vorlage: `.env.example`; die Datei wird nicht eingecheckt).
   stattdessen `einstellung_aendern` benutzen.
 - Fehlende Berechtigungen des Tokens zeigen sich als „Nitrado 403“.
 - Dieses Projekt ist nicht mit Nitrado verbunden oder von Nitrado unterstützt.
+
+## Lizenz
+
+MIT – siehe [LICENSE](LICENSE).

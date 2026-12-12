@@ -6,3 +6,6 @@ __pycache__/
 .idea/
 .vscode/
 .DS_Store
+
+# Arbeitsnotizen für Claude – bleiben lokal
+CLAUDE.md
