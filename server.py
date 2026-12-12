@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 import posixpath
 import re
 from typing import Any
@@ -64,6 +65,24 @@ def _aufruf(funktion, *args, **kwargs):
         return funktion(*args, **kwargs)
     except (NitradoFehler, rcon.RconFehler, OSError) as e:
         raise ToolError(str(e)) from e
+
+
+def _zeit(wert: Any) -> Any:
+    """Unix-Zeitstempel → lesbares Datum (lokale Zeit), sonst unverändert."""
+    if isinstance(wert, (int, float)) and wert > 0:
+        return datetime.fromtimestamp(wert).strftime("%Y-%m-%d %H:%M")
+    return wert
+
+
+GEHEIM = re.compile(r"pass|secret|token|_pw$", re.I)
+
+
+def _maskieren(einst: dict) -> dict:
+    """Werte, deren Schlüssel nach Passwort/Secret aussieht, nicht ausgeben."""
+    return {
+        k: _maskieren(v) if isinstance(v, dict) else ("***" if GEHEIM.search(k) and v else v)
+        for k, v in einst.items()
+    }
 
 
 def _dekodieren(inhalt: bytes) -> str:
@@ -186,7 +205,10 @@ def aktivitaetslog(seite: int = 1, service_id: int | None = None) -> str:
 @mcp.tool(annotations=LESEN)
 def einstellungen_lesen(kategorie: str | None = None, service_id: int | None = None) -> str:
     """Die Einstellungen aus dem Nitrado-Webinterface (Reiter 'Einstellungen'),
-    gruppiert nach Kategorie. Ohne kategorie: Übersicht aller Kategorien mit Werten."""
+    gruppiert nach Kategorie. Ohne kategorie: Übersicht aller Kategorien mit Werten.
+    Passwörter werden als *** gezeigt. Achtung: bei vielen Spielen (z. B. Minecraft)
+    stehen die eigentlichen Spieloptionen NICHT hier, sondern in Dateien wie
+    server.properties — die mit datei_lesen/datei_schreiben bearbeiten."""
     def holen():
         try:
             einst = nitrado.get(nitrado.gs(service_id, "/settings"))["data"]["settings"]
@@ -196,8 +218,8 @@ def einstellungen_lesen(kategorie: str | None = None, service_id: int | None = N
         if kategorie:
             if kategorie not in einst:
                 raise NitradoFehler(f"Kategorie '{kategorie}' unbekannt. Vorhanden: {', '.join(einst)}")
-            return einst[kategorie]
-        return einst
+            return _maskieren(einst[kategorie])
+        return _maskieren(einst)
     return _json(_aufruf(holen))
 
 
@@ -225,7 +247,7 @@ def dateien_liste(pfad: str | None = None, suche: str | None = None, service_id:
             "ordner": ordner,
             "eintraege": [
                 {"typ": e.get("type"), "name": e.get("name"), "pfad": e.get("path"),
-                 "groesse": e.get("size"), "geaendert": e.get("modified_at")}
+                 "groesse": e.get("size"), "geaendert": _zeit(e.get("modified_at"))}
                 for e in eintraege
             ],
         }
@@ -318,13 +340,26 @@ def datei_kopieren(quelle: str, ziel: str, service_id: int | None = None) -> str
 
 # ---------------------------------------------------------------- Konsole & Logs
 
-def _standard_log(service_id: int | None) -> str:
-    logs = nitrado.details(service_id, frisch=False).get("game_specific", {}).get("log_files") or []
-    for eintrag in logs:
-        pfad = eintrag if isinstance(eintrag, str) else (eintrag.get("path") if isinstance(eintrag, dict) else None)
-        if pfad:
-            return nitrado.absolut(pfad, service_id)
-    return nitrado.absolut("logs/latest.log", service_id)  # Minecraft-Standard
+def _ftproot(service_id: int | None) -> str:
+    """Wurzel, auf die sich game_specific.log_files/config_files beziehen.
+    Beispiel: Spielordner /games/<id>/ftproot/minecraftbukkit/ → /games/<id>/ftproot"""
+    spiel = nitrado.spielpfad(service_id).rstrip("/")
+    if "/ftproot" in spiel:
+        return spiel[: spiel.index("/ftproot") + len("/ftproot")]
+    return posixpath.dirname(spiel)
+
+
+def _log_kandidaten(service_id: int | None) -> list[str]:
+    """Mögliche Server-Logs, das wahrscheinlichste zuerst (…/latest.log vor alten Logs)."""
+    eintraege = nitrado.details(service_id, frisch=False).get("game_specific", {}).get("log_files") or []
+    pfade = []
+    for e in eintraege:
+        p = e if isinstance(e, str) else (e.get("path") if isinstance(e, dict) else None)
+        if p:
+            pfade.append(p if p.startswith("/") else posixpath.join(_ftproot(service_id), p))
+    pfade.append(nitrado.absolut("logs/latest.log", service_id))  # Minecraft-Standard
+    pfade.sort(key=lambda p: (not p.endswith("latest.log"), "fml" in p.lower()))
+    return list(dict.fromkeys(pfade))
 
 
 @mcp.tool(annotations=LESEN)
@@ -333,8 +368,16 @@ def log_lesen(zeilen: int = 100, pfad: str | None = None, filter: str | None = N
     """Die letzten Zeilen eines Logs. Ohne pfad: das Server-Log des Spiels
     (bei Minecraft logs/latest.log). filter: nur Zeilen, die diesen Text enthalten."""
     def holen():
-        datei = nitrado.absolut(pfad, service_id) if pfad else _standard_log(service_id)
-        roh = nitrado.datei_ende(datei, max(4096, zeilen * 400), service_id)
+        kandidaten = [nitrado.absolut(pfad, service_id)] if pfad else _log_kandidaten(service_id)
+        letzter_fehler = None
+        for datei in kandidaten:
+            try:
+                roh = nitrado.datei_ende(datei, max(4096, zeilen * 400), service_id)
+                break
+            except NitradoFehler as e:
+                letzter_fehler = e
+        else:
+            raise NitradoFehler(f"Kein Log gefunden ({', '.join(kandidaten)}): {letzter_fehler}")
         text_zeilen = _dekodieren(roh).splitlines()
         if filter:
             text_zeilen = [z for z in text_zeilen if filter.lower() in z.lower()]
@@ -359,8 +402,8 @@ def _rcon_passwort(service_id: int | None) -> str | None:
 def konsole_befehl(befehl: str, service_id: int | None = None) -> str:
     """Schickt einen Befehl an die Spielkonsole, z. B. 'say Hallo', 'whitelist add Name',
     'op Name', 'time set day' (bei Minecraft ohne führenden Schrägstrich).
-    Weg 1: Nitrado-API. Weg 2 (Fallback): RCON, wenn eingerichtet — dann kommt auch
-    die Antwort des Servers zurück. Bei Weg 1 die Wirkung ggf. mit log_lesen prüfen."""
+    Weg 1: Nitrado-API (Antwort des Spiels erscheint dann im Log → danach log_lesen).
+    Weg 2 (Fallback): RCON, wenn eingerichtet — dann kommt die Antwort direkt zurück."""
     _schreibschutz()
     befehl = befehl.strip().lstrip("/")
     fehler_api = None
@@ -374,8 +417,9 @@ def konsole_befehl(befehl: str, service_id: int | None = None) -> str:
         passwort = _rcon_passwort(service_id)
         if not passwort:
             raise NitradoFehler(
-                f"Nitrado-API lehnte ab ({fehler_api}) und RCON ist nicht eingerichtet "
-                "(enable-rcon/rcon.password in server.properties oder NITRADO_RCON_PASSWORT).")
+                f"Nitrado-API lehnte ab ({fehler_api}) und RCON ist nicht eingerichtet. "
+                "Für Minecraft: in server.properties enable-rcon=true und ein rcon.password "
+                "setzen, Server neu starten (oder NITRADO_RCON_PASSWORT angeben).")
         d = nitrado.details(service_id, frisch=False)
         port = d.get("rcon_port") or 25575
         ausgabe = rcon.befehl(d["ip"], int(port), passwort, befehl)
@@ -385,8 +429,9 @@ def konsole_befehl(befehl: str, service_id: int | None = None) -> str:
 
 @mcp.tool(annotations=LESEN)
 def konsole_ausgabe(service_id: int | None = None) -> str:
-    """Die letzten Zeilen der Live-Konsole (über die Nitrado-API, falls das Spiel
-    einen Application-Server hat). Sonst log_lesen benutzen."""
+    """Die letzten Zeilen der Live-Konsole über die Nitrado-API. Bei vielen Servern
+    (z. B. Minecraft) nicht verfügbar ('Application Server ist nicht erreichbar') —
+    dann log_lesen benutzen; Antworten auf konsole_befehl stehen dort."""
     def holen():
         daten = nitrado.get(nitrado.gs(service_id, "/app_server"), command="")
         return _json(daten.get("data", daten))
