@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from urllib.parse import parse_qsl
 
 os.environ["NITRADO_TOKEN"] = "test-token"
 os.environ.pop("NITRADO_SERVICE_ID", None)
@@ -28,7 +29,7 @@ def api(request: httpx.Request) -> httpx.Response:
     assert request.headers["Authorization"] == "Bearer test-token"
     p, q = request.url.path, request.url.params
     AUFRUFE.append(f"{request.method} {p}")
-    form = dict(x.split("=", 1) for x in request.content.decode().split("&") if "=" in x)
+    form = dict(parse_qsl(request.content.decode()))
     ok = lambda data=None, msg="ok": httpx.Response(200, json={"status": "success", "message": msg, "data": data or {}})  # noqa: E731
     if p == "/services":
         return ok({"services": [{"id": 42, "type": "gameserver", "status": "active",
@@ -45,7 +46,7 @@ def api(request: httpx.Request) -> httpx.Response:
     if p.endswith("/file_server/seek"):
         return httpx.Response(400, json={"status": "error", "message": "seek nicht im Fake"})
     if p.endswith("/file_server/upload"):
-        return ok({"token": {"url": "https://fs.test/upload/", "token": "ul:" + form["path"].replace("%2F", "/") + "/" + form["file"]}})
+        return ok({"token": {"url": "https://fs.test/upload/", "token": "ul:" + form["path"] + "/" + form["file"]}})
     if p.endswith("/file_server/copy") or p.endswith("/restart") or p.endswith("/settings"):
         return ok(msg="erledigt")
     if p.endswith("/app_server/command"):
@@ -60,16 +61,28 @@ def transfer(request: httpx.Request) -> httpx.Response:
         assert request.headers["content-type"] == "application/binary"
         DATEIEN[request.headers["token"][3:]] = request.content
         return httpx.Response(200, json={"status": "success"})
+    if request.url.host == "plugins.test":
+        if request.url.path == "/seite":
+            return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<html>")
+        if request.url.path == "/weiter":
+            return httpx.Response(302, headers={"location": "https://plugins.test/dl/Cool%20Plugin-1.2.jar"})
+        return httpx.Response(200, headers={"content-type": "application/java-archive"}, content=JAR)
     return httpx.Response(404)
+
+
+JAR = bytes(range(256)) * 40  # binär, mit Nullbytes
 
 
 server.nitrado._http = httpx.Client(base_url="https://api.test", transport=httpx.MockTransport(api),
                                     headers=server.nitrado._http.headers)
-server.nitrado._transfer = httpx.Client(transport=httpx.MockTransport(transfer))
+server.nitrado.transfer = httpx.Client(transport=httpx.MockTransport(transfer), follow_redirects=True)
 
 
 async def tool(name: str, **args) -> str:
-    ergebnis = await server.mcp.call_tool(name, args)
+    try:
+        ergebnis = await server.mcp.call_tool(name, args)
+    except Exception as e:  # ToolError → als Text zurück, damit Tests die Meldung prüfen können
+        return f"FEHLER: {e}"
     inhalt = ergebnis[0] if isinstance(ergebnis, tuple) else ergebnis
     if hasattr(inhalt, "content"):
         inhalt = inhalt.content
@@ -95,6 +108,20 @@ async def main() -> None:
     assert json.loads(await tool("dateien_liste"))["eintraege"][0]["name"] == "server.properties"
     print(await tool("einstellung_aendern", kategorie="general", schluessel="motd", wert="x"))
     print(await tool("server_neustarten", ingame_nachricht="Gleich Neustart"))
+
+    # Binärdateien
+    import tempfile
+    from pathlib import Path
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "Mein.jar").write_bytes(JAR)
+    print(await tool("datei_hochladen", lokaler_pfad=str(tmp / "Mein.jar"), ziel="plugins"))
+    assert DATEIEN[f"{SPIELORDNER}/plugins/Mein.jar"] == JAR
+    print(await tool("datei_von_url", url="https://plugins.test/weiter"))
+    assert DATEIEN[f"{SPIELORDNER}/plugins/Cool Plugin-1.2.jar"] == JAR
+    assert "Webseite" in await tool("datei_von_url", url="https://plugins.test/seite")
+    print(await tool("datei_herunterladen", pfad="plugins/Mein.jar", lokaler_pfad=str(tmp / "zurueck")+"/"))
+    assert (tmp / "zurueck" / "Mein.jar").read_bytes() == JAR
+    assert "existiert schon" in await tool("datei_herunterladen", pfad="plugins/Mein.jar", lokaler_pfad=str(tmp / "zurueck"))
 
     server.konfig.nur_lesen = True
     try:

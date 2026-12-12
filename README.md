@@ -9,7 +9,8 @@ Er nutzt die offizielle Nitrado-API und kann:
 |---|---|
 | Server | `server_liste`, `server_status`, `server_starten`, `server_stoppen`, `server_neustarten`, `statistik`, `aktivitaetslog` |
 | Einstellungen (Webinterface) | `einstellungen_lesen`, `einstellung_aendern` |
-| Dateien | `dateien_liste`, `datei_lesen`, `datei_schreiben` (mit `.bak`-Sicherung), `datei_kopieren`, `datei_verschieben`, `datei_loeschen`, `ordner_anlegen` |
+| Dateien (Text) | `dateien_liste`, `datei_lesen`, `datei_schreiben` (mit `.bak`-Sicherung), `datei_kopieren`, `datei_verschieben`, `datei_loeschen`, `ordner_anlegen` |
+| Dateien (binär, z. B. Plugins) | `datei_hochladen` (vom eigenen Rechner), `datei_von_url` (direkt aus dem Internet), `datei_herunterladen` (auf den eigenen Rechner) |
 | Konsole & Logs | `konsole_befehl` (Nitrado-API, Fallback RCON), `konsole_ausgabe`, `log_lesen` |
 | Datenbank | `mysql_abfrage` (die MySQL-Datenbank, die Nitrado zum Server mitliefert) |
 
@@ -153,8 +154,16 @@ schreiben (Vorlage: `.env.example`; die Datei wird nicht eingecheckt).
 - „Schreib ‚Neustart in 5 Minuten‘ in den Chat.“ / „Füge Spieler XY zur Whitelist hinzu.“
 - „Zeig mir die letzten 50 Zeilen vom Log, nur Fehler.“
 - „Welche Tabellen liegen in der MySQL-Datenbank?“
+- „Lad ~/Downloads/MeinPlugin.jar in den plugins-Ordner und starte den Server neu.“
+- „Installier das Plugin von diesem Link: https://…/plugin.jar“ (direkter Download-Link, keine Webseite)
+- „Hol mir die config.yml von Plugin X in meinen Downloads-Ordner.“
 
 ## Hinweise
+
+- **Plugins/Mods** werden erst nach einem Neustart geladen. Nur Dateien aus
+  vertrauenswürdigen Quellen hochladen – ein Plugin hat vollen Zugriff auf den Server.
+- `datei_hochladen` und `datei_herunterladen` arbeiten mit dem Dateisystem des Rechners,
+  auf dem der MCP läuft (also deinem Mac/PC). `datei_von_url` lädt höchstens 512 MB.
 
 - Nitrado überschreibt bei manchen Spielen Konfigurationsdateien aus den
   Webinterface-Einstellungen. Wenn eine Dateiänderung nach dem Neustart wieder weg ist,

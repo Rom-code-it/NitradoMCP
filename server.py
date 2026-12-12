@@ -85,6 +85,34 @@ def _maskieren(einst: dict) -> dict:
     }
 
 
+def _sichern(absolut: str, service_id: int | None) -> bool:
+    """Kopiert eine vorhandene Serverdatei nach '<name>.bak'. False, wenn es sie nicht gibt."""
+    ordner, name = posixpath.split(absolut)
+    try:
+        nitrado.post(nitrado.gs(service_id, "/file_server/copy"),
+                     source_path=absolut, target_path=ordner, target_name=name + ".bak")
+        return True
+    except NitradoFehler:
+        return False
+
+
+def _groesse(n: int) -> str:
+    for einheit in ("Bytes", "KB", "MB", "GB"):
+        if n < 1024 or einheit == "GB":
+            return f"{n:.0f} {einheit}" if einheit == "Bytes" else f"{n:.1f} {einheit}"
+        n /= 1024
+    return str(n)
+
+
+def _server_ziel(ziel: str, dateiname: str, service_id: int | None) -> str:
+    """Zielpfad auf dem Server. Endet ziel auf '/' oder hat die letzte Komponente keine
+    Dateiendung (z. B. 'plugins'), gilt es als Ordner und der Dateiname wird angehängt."""
+    letzte = posixpath.basename(ziel.rstrip("/"))
+    if ziel.endswith("/") or not ziel.strip() or "." not in letzte:
+        return nitrado.absolut(posixpath.join(ziel, dateiname) if ziel.strip() else dateiname, service_id)
+    return nitrado.absolut(ziel, service_id)
+
+
 def _dekodieren(inhalt: bytes) -> str:
     for kodierung in ("utf-8", "latin-1"):
         try:
@@ -278,15 +306,8 @@ def datei_schreiben(pfad: str, inhalt: str, sicherung: bool = True, service_id: 
     _schreibschutz()
     def schreiben():
         absolut = nitrado.absolut(pfad, service_id)
-        ordner, name = posixpath.split(absolut)
-        gesichert = False
-        if sicherung:
-            try:
-                nitrado.post(nitrado.gs(service_id, "/file_server/copy"),
-                             source_path=absolut, target_path=ordner, target_name=name + ".bak")
-                gesichert = True
-            except NitradoFehler:
-                pass  # Datei existiert vermutlich noch nicht
+        name = posixpath.basename(absolut)
+        gesichert = sicherung and _sichern(absolut, service_id)
         nitrado.datei_hochladen(absolut, inhalt.encode("utf-8"), service_id)
         return f"{absolut} geschrieben ({len(inhalt.encode('utf-8'))} Bytes)" + (
             f", Sicherung: {name}.bak" if gesichert else "")
@@ -336,6 +357,107 @@ def datei_kopieren(quelle: str, ziel: str, service_id: int | None = None) -> str
     _aufruf(nitrado.post, nitrado.gs(service_id, "/file_server/copy"),
             source_path=q, target_path=ordner, target_name=name)
     return f"{q} kopiert nach {z}"
+
+
+# ---------------------------------------------------------------- Binärdateien (Plugins, Welten …)
+
+MAX_URL_BYTES = 512 * 1024 * 1024
+
+
+def _hochladen_mit_sicherung(absolut: str, daten: bytes, sicherung: bool, service_id: int | None) -> str:
+    gesichert = sicherung and _sichern(absolut, service_id)
+    nitrado.datei_hochladen(absolut, daten, service_id)
+    return f"{absolut} hochgeladen ({_groesse(len(daten))})" + (
+        f", vorherige Version gesichert als {posixpath.basename(absolut)}.bak" if gesichert else "")
+
+
+@mcp.tool(annotations=GEFAEHRLICH)
+def datei_hochladen(lokaler_pfad: str, ziel: str = "", sicherung: bool = False,
+                    service_id: int | None = None) -> str:
+    """Lädt eine beliebige Datei (auch binär, z. B. ein Plugin-.jar) vom Rechner, auf dem
+    dieser MCP läuft, auf den Server. ziel: Ordner (z. B. 'plugins') oder voller Zielpfad;
+    leer = Spielordner. Gleichnamige Dateien werden überschrieben; sicherung=True legt
+    vorher '<name>.bak' an. Plugins/Mods werden erst nach server_neustarten geladen."""
+    _schreibschutz()
+
+    def hochladen():
+        from pathlib import Path
+
+        quelle = Path(lokaler_pfad).expanduser()
+        if not quelle.is_file():
+            raise NitradoFehler(f"Lokale Datei nicht gefunden: {quelle}")
+        absolut = _server_ziel(ziel, quelle.name, service_id)
+        return _hochladen_mit_sicherung(absolut, quelle.read_bytes(), sicherung, service_id)
+    return _aufruf(hochladen)
+
+
+def _dateiname_aus_antwort(antwort, url: str) -> str:
+    from urllib.parse import unquote, urlparse
+
+    cd = antwort.headers.get("content-disposition", "")
+    treffer = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd, re.I) or re.search(r'filename="?([^";]+)"?', cd, re.I)
+    if treffer:
+        return posixpath.basename(unquote(treffer.group(1).strip()))
+    for kandidat in (str(antwort.url), url):
+        name = posixpath.basename(unquote(urlparse(kandidat).path))
+        if name:
+            return name
+    raise NitradoFehler("Dateiname nicht ermittelbar — bitte im ziel einen vollen Dateipfad angeben.")
+
+
+@mcp.tool(annotations=GEFAEHRLICH)
+def datei_von_url(url: str, ziel: str = "plugins", sicherung: bool = False,
+                  service_id: int | None = None) -> str:
+    """Lädt eine Datei aus dem Internet herunter und legt sie direkt auf den Server —
+    z. B. ein Plugin von Modrinth, Hangar oder GitHub-Releases (direkter Download-Link
+    auf die .jar, keine Webseite). ziel: Ordner (Standard 'plugins') oder voller Zielpfad.
+    Nur Quellen nutzen, denen der Nutzer vertraut. Danach meist server_neustarten."""
+    _schreibschutz()
+
+    def holen():
+        import httpx
+
+        if not url.lower().startswith(("https://", "http://")):
+            raise NitradoFehler("Nur http(s)-Links werden unterstützt.")
+        try:
+            with nitrado.transfer.stream("GET", url, headers={"User-Agent": "nitrado-mcp"}) as antwort:
+                antwort.raise_for_status()
+                if "text/html" in antwort.headers.get("content-type", ""):
+                    raise NitradoFehler(
+                        "Der Link liefert eine Webseite, keine Datei. Bitte den direkten Download-Link nehmen.")
+                daten = bytearray()
+                for teil in antwort.iter_bytes():
+                    daten += teil
+                    if len(daten) > MAX_URL_BYTES:
+                        raise NitradoFehler(f"Datei größer als {_groesse(MAX_URL_BYTES)} — abgebrochen.")
+                name = _dateiname_aus_antwort(antwort, url)
+        except httpx.HTTPError as e:
+            raise NitradoFehler(f"Download von {url} fehlgeschlagen: {e}") from e
+        absolut = _server_ziel(ziel, name, service_id)
+        return _hochladen_mit_sicherung(absolut, bytes(daten), sicherung, service_id)
+    return _aufruf(holen)
+
+
+@mcp.tool(annotations=AENDERN)
+def datei_herunterladen(pfad: str, lokaler_pfad: str = "~/Downloads", ueberschreiben: bool = False,
+                        service_id: int | None = None) -> str:
+    """Lädt eine Datei vom Server auf den Rechner, auf dem dieser MCP läuft (auch binär).
+    lokaler_pfad: Ordner (Standard ~/Downloads) oder voller Dateipfad. Vorhandene lokale
+    Dateien werden nur mit ueberschreiben=True ersetzt. Ordner gehen nicht am Stück."""
+    def holen():
+        from pathlib import Path
+
+        absolut = nitrado.absolut(pfad, service_id)
+        ziel = Path(lokaler_pfad).expanduser()
+        if ziel.is_dir() or lokaler_pfad.endswith(("/", "\\")):
+            ziel = ziel / posixpath.basename(absolut)
+        if ziel.exists() and not ueberschreiben:
+            raise NitradoFehler(f"{ziel} existiert schon (ueberschreiben=True zum Ersetzen).")
+        daten = nitrado.datei_herunterladen(absolut, service_id)
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        ziel.write_bytes(daten)
+        return f"{absolut} → {ziel} ({_groesse(len(daten))})"
+    return _aufruf(holen)
 
 
 # ---------------------------------------------------------------- Konsole & Logs

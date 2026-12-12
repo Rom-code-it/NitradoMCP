@@ -33,7 +33,7 @@ class Nitrado:
             timeout=60,
         )
         # Dateitransfers gehen an andere Hosts (Token-URLs), ohne Bearer-Header.
-        self._transfer = httpx.Client(timeout=120, follow_redirects=True)
+        self.transfer = httpx.Client(timeout=120, follow_redirects=True)
         self._details_cache: dict[int, dict] = {}
 
     # ------------------------------------------------------------ Grundlagen
@@ -121,7 +121,7 @@ class Nitrado:
     def datei_herunterladen(self, pfad: str, service_id: int | None = None) -> bytes:
         token = self.get(self.gs(service_id, "/file_server/download"), file=pfad)["data"]["token"]
         try:
-            antwort = self._transfer.get(token["url"], params={"token": token["token"]})
+            antwort = self.transfer.get(token["url"], params={"token": token["token"]})
             antwort.raise_for_status()
         except httpx.HTTPError as e:
             raise NitradoFehler(f"Download von {pfad} fehlgeschlagen: {e}") from e
@@ -131,7 +131,7 @@ class Nitrado:
         ordner, name = posixpath.split(pfad)
         token = self.post(self.gs(service_id, "/file_server/upload"), path=ordner, file=name)["data"]["token"]
         try:
-            antwort = self._transfer.post(
+            antwort = self.transfer.post(
                 token["url"],
                 content=inhalt,
                 headers={"content-type": "application/binary", "token": token["token"]},
@@ -147,7 +147,7 @@ class Nitrado:
                 self.gs(service_id, "/file_server/seek"),
                 file=pfad, offset=-bytes_, length=bytes_, mode="raw",
             )["data"]["token"]
-            antwort = self._transfer.get(token["url"], params={"token": token["token"]})
+            antwort = self.transfer.get(token["url"], params={"token": token["token"]})
             antwort.raise_for_status()
             return antwort.content
         except (NitradoFehler, httpx.HTTPError, KeyError):
